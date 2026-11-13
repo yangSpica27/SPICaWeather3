@@ -133,11 +133,12 @@ public class PolygonShape extends Shape {
             ? vecPool.get(Settings.maxPolygonVertices)
             : new Vec2[Settings.maxPolygonVertices];
     int tempCount = 0;
+    final float weldTolerance = 0.5f * Settings.linearSlop;
     for (int i = 0; i < n; ++i) {
       Vec2 v = verts[i];
       boolean unique = true;
       for (int j = 0; j < tempCount; ++j) {
-        if (MathUtils.distanceSquared(v, ps[j]) < 0.5f * Settings.linearSlop) {
+        if (MathUtils.distanceSquared(v, ps[j]) < weldTolerance * weldTolerance) {
           unique = false;
           break;
         }

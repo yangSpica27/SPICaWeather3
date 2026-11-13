@@ -9,7 +9,6 @@ import android.text.SpannableStringBuilder
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.style.AbsoluteSizeSpan
-import android.text.style.StyleSpan
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -319,7 +318,7 @@ private fun createSolidCollisionBitmap(
     val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = android.graphics.Color.WHITE
         textSize = textSizePx.toFloat()
-        typeface = Typeface.DEFAULT_BOLD
+        typeface = Typeface.create(Typeface.DEFAULT, 600, false)
     }
     val textWidthPx = (widthPx - paddingStartPx).coerceAtLeast(1)
     val layout = StaticLayout.Builder
@@ -347,13 +346,11 @@ private fun createTemperatureCollisionBitmap(
     val text = SpannableStringBuilder("${temperature}°").apply {
         val tempEnd = temperature.toString().length
         setSpan(AbsoluteSizeSpan(temperatureTextSizePx), 0, tempEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        setSpan(StyleSpan(Typeface.BOLD), 0, tempEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         setSpan(AbsoluteSizeSpan(unitTextSizePx), tempEnd, length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        setSpan(StyleSpan(Typeface.BOLD), tempEnd, length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
     }
     val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = android.graphics.Color.WHITE
-        typeface = Typeface.DEFAULT_BOLD
+        typeface = Typeface.create(Typeface.DEFAULT, 800, false)
     }
     val layout = StaticLayout.Builder
         .obtain(text, 0, text.length, paint, widthPx)

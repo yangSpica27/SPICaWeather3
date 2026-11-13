@@ -19,6 +19,7 @@ internal data class RainRenderState(
     val active: Boolean,
     val collisionRect: FloatArray?,
     val textCollisions: List<RainTextCollision>,
+    val lighting: RainLighting = RainLighting.Default,
 )
 
 /** 一个 Surface 对应一个线程，避免旧线程退出时释放新 Surface 的 EGL 句柄。 */
@@ -113,13 +114,13 @@ internal class RainRenderThread(
             sim.pendingCollisionRect = state.collisionRect
             sim.pendingTextCollisions = state.textCollisions
             repeat(clock.advance(frameTimeNanos)) {
-                sim.update()
                 streaks!!.update(RainFrameClock.STEP_SECONDS)
+                sim.update()
             }
             GLES30.glViewport(0, 0, state.width, state.height)
             GLES30.glClearColor(0f, 0f, 0f, 0f)
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-            renderer!!.draw(sim, state.width, state.height, streaks)
+            renderer!!.draw(sim, state.width, state.height, streaks, state.lighting)
             checkEgl(EGL14.eglSwapBuffers(eglDisplay, eglSurface), "eglSwapBuffers")
         } catch (error: RuntimeException) {
             Log.e("RainRenderThread", "Rain rendering failed", error)
@@ -144,7 +145,11 @@ internal class RainRenderThread(
                 it.pendingTextCollisions = state.textCollisions
                 it.init()
             }
-            streaks = BackgroundRainStreaks(state.width, state.height)
+            val scene = simulation!!
+            streaks = BackgroundRainStreaks(
+                state.width, state.height, floorY = scene.floorY,
+                onFloorImpact = scene::onFloorImpact,
+            )
             clock.reset()
         }
     }

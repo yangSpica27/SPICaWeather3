@@ -50,7 +50,8 @@ import kotlin.random.Random
 fun SnowView(show: Boolean = true) {
   ShowOnIdleContent(visible = show, modifier = Modifier.fillMaxSize()) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-      val snowSystem = remember {
+      if (constraints.maxWidth <= 0 || constraints.maxHeight <= 0) return@BoxWithConstraints
+      val snowSystem = remember(constraints.maxWidth, constraints.maxHeight) {
         SnowParticleSystem(
           width = constraints.maxWidth,
           height = constraints.maxHeight
@@ -67,13 +68,13 @@ fun SnowView(show: Boolean = true) {
         onDispose { computeContext.close() }
       }
 
-      LaunchedEffect(Unit) {
+      LaunchedEffect(snowSystem) {
         snowSystem.initialize()
         launch(computeContext) {
           while (isActive) {
-            snowSystem.update()
-            awaitFrame()
-            frameTime = System.currentTimeMillis()
+            val time = awaitFrame()
+            snowSystem.update(time)
+            frameTime = time
           }
         }
       }
@@ -109,10 +110,11 @@ private data class Snowflake(
 /**
  * 雪花粒子系统
  */
-private class SnowParticleSystem(
+internal class SnowParticleSystem(
   private val width: Int,
   private val height: Int,
-  private val proportion: Float = 80f
+  private val proportion: Float = 80f,
+  private val random: Random = Random.Default,
 ) {
   private lateinit var world: World
   private val particleGroups = ArrayList<ParticleGroup>()
@@ -123,15 +125,23 @@ private class SnowParticleSystem(
   private val maxSnowflakes = 120
   private val particleLifetime = 6000L
   
+  private val bounds = SnowFieldBounds(width, height)
+  private var elapsedSteps = 0L
+  private var lastFrameNanos = Long.MIN_VALUE
+  private var accumulatedTicks = 0L
+  private val gravity = Vec2()
+
   // 风力模拟
   private var windForceX = 0f
-  private var windTick = 0
-  private val windChangeInterval = 40
 
   // 复用的 Path 对象和预计算的六角形三角函数查找表
   private val hexPath = android.graphics.Path()
 
   companion object {
+    private const val STEPS_PER_SECOND = 120
+    private const val NANOS_PER_SECOND = 1_000_000_000L
+    private const val MAX_FRAME_NANOS = 50_000_000L
+    private const val STEP_SECONDS = 1f / STEPS_PER_SECOND
     private val HEX_COS = FloatArray(6) { i -> cos(Math.toRadians((i * 60).toDouble())).toFloat() }
     private val HEX_SIN = FloatArray(6) { i -> sin(Math.toRadians((i * 60).toDouble())).toFloat() }
   }
@@ -167,6 +177,12 @@ private class SnowParticleSystem(
       world.particleMaxCount = 1500
       world.particleDamping = 0.5f // 增加阻尼，减少反弹
       world.particleDensity = 1.2f // 增加密度，更容易下落
+      particleGroups.clear()
+      snowflakes.clear()
+      elapsedSteps = 0L
+      lastFrameNanos = Long.MIN_VALUE
+      accumulatedTicks = 0L
+      windForceX = snowWindAt(0.0)
       
       // 初始化 JBox2D 粒子组（用于物理模拟）
       repeat(maxParticleGroups) { index ->
@@ -200,33 +216,29 @@ private class SnowParticleSystem(
     val shape = CircleShape()
     
     // 随机大小的雪花
-    val baseRadius = 4f + Random.nextFloat() * 8f
+    val baseRadius = 4f + random.nextFloat() * 8f
     shape.radius = baseRadius / proportion
     def.shape = shape
     // 使用粉末粒子类型，不会相互碰撞反弹
     def.flags = ParticleType.b2_powderParticle
     
-    // 初始位置：顶部随机分布
-    val x = Random.nextFloat() * width / proportion
-    val y = if (index >= 0) {
-      // 初始化时错开高度，从顶部到屏幕中间区域
-      -index * 0.3f * (height / proportion)
-    } else {
-      // 重生时从顶部开始
-      -(Random.nextFloat() * 2f)  * (height / proportion)
-    }
+    // 首次铺满雪场；后续从视口上方重生，横向越界单独循环。
+    val x = bounds.randomX(random) / proportion
+    val y = (if (index >= 0) bounds.initialY(random) else bounds.spawnY(random)) / proportion
     def.position.set(x, y)
     
     // 初始速度：确保向下落 + 随机水平漂移
-    val horizontalDrift = (Random.nextFloat() - 0.5f) * 1.5f
-    val fallSpeed = 5f + Random.nextFloat() * 3f // 增加下落速度
+    val horizontalDrift = (random.nextFloat() - 0.5f) * 1.5f
+    val fallSpeed = 5f + random.nextFloat() * 3f // 增加下落速度
     def.linearVelocity.set(horizontalDrift, fallSpeed)
     
     // 设置速度上限，防止异常加速
     def.linearVelocity.y = def.linearVelocity.y.coerceAtMost(3f)
     
     val group = world.createParticleGroup(def)
-    group.userData = System.currentTimeMillis() + (if (index >= 0) index * 150L else 0L)
+    // 错开发射年龄，避免全屏初始化后整批同时回收。
+    group.userData = elapsedSteps - if (index >= 0)
+      random.nextLong(particleLifetime * STEPS_PER_SECOND / 1000L) else 0L
     
     return group
   }
@@ -235,97 +247,105 @@ private class SnowParticleSystem(
    * 创建装饰性雪花（纯视觉）
    */
   private fun createDecorativeSnowflake(index: Int = -1): Snowflake {
-    val layer = Random.nextInt(3) // 随机分配到三层
+    val layer = random.nextInt(3) // 随机分配到三层
     val size = when (layer) {
-      0 -> 2f + Random.nextFloat() * 3f  // 远景 - 小
-      1 -> 4f + Random.nextFloat() * 4f  // 中景
-      else -> 6f + Random.nextFloat() * 6f // 近景 - 大
+      0 -> 2f + random.nextFloat() * 3f  // 远景 - 小
+      1 -> 4f + random.nextFloat() * 4f  // 中景
+      else -> 6f + random.nextFloat() * 6f // 近景 - 大
     }
     
     val speed = when (layer) {
-      0 -> 0.3f + Random.nextFloat() * 0.3f  // 远景 - 慢
-      1 -> 0.6f + Random.nextFloat() * 0.5f  // 中景
-      else -> 1f + Random.nextFloat() * 0.8f   // 近景 - 快
+      0 -> 0.3f + random.nextFloat() * 0.3f  // 远景 - 慢
+      1 -> 0.6f + random.nextFloat() * 0.5f  // 中景
+      else -> 1f + random.nextFloat() * 0.8f   // 近景 - 快
     }
     
-    val x = Random.nextFloat() * width
-    val y = if (index >= 0) {
-      -(index * 10f) // 初始化时错开，从顶部开始
-    } else {
-      -(Random.nextFloat() * 100f) // 重生时从顶部
-    }
+    val x = bounds.randomX(random)
+    val y = if (index >= 0) bounds.initialY(random) else bounds.spawnY(random)
     
     return Snowflake(
       x = x,
       y = y,
       size = size,
       speed = speed,
-      rotation = Random.nextFloat() * 360f,
-      rotationSpeed = (Random.nextFloat() - 0.5f) * 2f,
-      alpha = 0.4f + Random.nextFloat() * 0.6f,
+      rotation = random.nextFloat() * 360f,
+      rotationSpeed = (random.nextFloat() - 0.5f) * 2f,
+      alpha = 0.4f + random.nextFloat() * 0.6f,
       layer = layer
     )
   }
   
-  fun update() {
+  fun update(frameTimeNanos: Long) {
     synchronized(this) {
-      val now = System.currentTimeMillis()
-      
-      // 更新风力（双正弦波叠加，模拟真实风）
-      windTick++
-      if (windTick >= windChangeInterval) {
-        windTick = 0
-        val time = now / 1000f
-        // 减小风力强度，防止粒子被吹飞
-        windForceX = (sin(time * 0.6) * 1.5f + 
-                     sin(time * 0.28) * 0.8f + 
-                     cos(time * 0.15) * 0.5f).toFloat()
+      val previous = lastFrameNanos
+      lastFrameNanos = frameTimeNanos
+      if (previous == Long.MIN_VALUE) return
+      accumulatedTicks += (frameTimeNanos - previous).coerceIn(0L, MAX_FRAME_NANOS) * STEPS_PER_SECOND
+      val steps = (accumulatedTicks / NANOS_PER_SECOND).toInt()
+      accumulatedTicks %= NANOS_PER_SECOND
+      repeat(steps) { step() }
+    }
+  }
+
+  private fun step() {
+    elapsedSteps++
+    val seconds = elapsedSteps / STEPS_PER_SECOND.toDouble()
+    windForceX = snowWindAt(seconds)
+    gravity.set(windForceX, 5.5f)
+    world.gravity = gravity
+
+    // 更新并回收过期的 JBox2D 粒子组
+    for (index in particleGroups.indices) {
+      val group = particleGroups[index]
+      val ageMs = (elapsedSteps - (group.userData as Long)) * 1000L / STEPS_PER_SECOND
+      if (ageMs >= particleLifetime || belowViewport(group)) {
+        world.destroyParticlesInGroup(group)
+        particleGroups[index] = createParticleGroup()
       }
-      // 确保重力始终向下，Y轴为正
-      world.gravity = Vec2(windForceX, 5.5f)
-      
-      // 更新并回收过期的 JBox2D 粒子组
-      val expiredGroups = mutableListOf<ParticleGroup>()
-      for (group in particleGroups) {
-        val birthTime = group.userData as Long
-        if (now - birthTime > particleLifetime) {
-          expiredGroups.add(group)
-        }
-      }
-      expiredGroups.forEach { oldGroup ->
-        world.destroyParticlesInGroup(oldGroup)
-        val newGroup = createParticleGroup()
-        val index = particleGroups.indexOf(oldGroup)
-        particleGroups[index] = newGroup
-      }
-      
-      // 更新物理世界
-      world.step(1f / 120f, 8, 3)
-      
-      // 更新装饰性雪花
-      snowflakes.forEachIndexed { index, flake ->
-        // 下落运动
-        flake.y += flake.speed
-        
-        // 水平飘移（受风影响）
-        val windEffect = windForceX * (flake.layer + 1) * 0.15f
-        flake.x += windEffect + sin((now / 1000f + index) * 0.8f) * 0.3f
-        
-        // 旋转
-        flake.rotation += flake.rotationSpeed
-        
-        // 回收超出屏幕的雪花
-        if (flake.y > height + 50 || flake.x < -50 || flake.x > width + 50) {
-          val newFlake = createDecorativeSnowflake()
-          snowflakes[index] = newFlake
-          // 层变化时更新索引
-          if (newFlake.layer != flake.layer) {
-            snowflakesByLayer[flake.layer].remove(index)
-            snowflakesByLayer[newFlake.layer].add(index)
-          }
+    }
+
+    // 更新物理世界
+    world.step(STEP_SECONDS, 8, 3)
+    val positions = world.particlePositionBuffer
+    for (index in 0 until world.particleCount) {
+      val position = positions[index]
+      position.x = bounds.wrapX(position.x * proportion) / proportion
+    }
+
+    // 更新装饰性雪花
+    snowflakes.forEachIndexed { index, flake ->
+      // 下落运动
+      val frameScale = STEP_SECONDS * 60f
+      flake.y += flake.speed * frameScale
+
+      // 水平飘移（受风影响）
+      val windEffect = windForceX * (flake.layer + 1) * 0.15f
+      flake.x = bounds.wrapX(flake.x +
+        (windEffect + sin((seconds + index) * 0.8).toFloat() * 0.3f) * frameScale)
+
+      // 旋转
+      flake.rotation = (flake.rotation + flake.rotationSpeed * frameScale) % 360f
+
+      // 回收超出屏幕的雪花
+      if (bounds.belowBottom(flake.y)) {
+        val newFlake = createDecorativeSnowflake()
+        snowflakes[index] = newFlake
+        // 层变化时更新索引
+        if (newFlake.layer != flake.layer) {
+          snowflakesByLayer[flake.layer].remove(index)
+          snowflakesByLayer[newFlake.layer].add(index)
         }
       }
     }
+  }
+
+  private fun belowViewport(group: ParticleGroup): Boolean {
+    if (group.particleCount == 0) return true
+    val positions = world.particlePositionBuffer
+    for (index in group.bufferIndex until group.bufferIndex + group.particleCount) {
+      if (!bounds.belowBottom(positions[index].y * proportion)) return false
+    }
+    return true
   }
   
   fun render(canvas: Canvas) {
@@ -357,7 +377,7 @@ private class SnowParticleSystem(
       
       // 绘制 JBox2D 物理粒子
       val positionBuffer = world.particlePositionBuffer
-      val count = positionBuffer.size
+      val count = world.particleCount
       
       for (i in 0 until count) {
         val pos = positionBuffer[i]

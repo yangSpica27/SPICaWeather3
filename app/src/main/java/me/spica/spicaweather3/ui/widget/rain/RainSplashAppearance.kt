@@ -2,10 +2,10 @@ package me.spica.spicaweather3.ui.widget.rain
 
 /** 水花外观只使用模拟时间与固定种子，不改变物理随机序列，也不会每帧重新随机大小。 */
 internal object RainSplashAppearance {
-    fun durationSeconds(seed: Int): Float = 0.42f + noise(seed xor 0x6d2b79f5) * 0.38f
+    fun durationSeconds(seed: Int): Float = 0.90f + noise(seed xor 0x6d2b79f5) * 0.45f
 
     fun particleDurationSeconds(seed: Int, particleInGroup: Int, groupDuration: Float): Float =
-        groupDuration * (0.75f + noise(seed * 31 + particleInGroup * 17) * 0.25f)
+        groupDuration * (0.88f + noise(seed * 31 + particleInGroup * 17) * 0.12f)
 
     fun sizeVariation(seed: Int, particleInGroup: Int): Float {
         val value = noise(seed * 13 + particleInGroup * 101 + 0x1b873593)
@@ -18,13 +18,13 @@ internal object RainSplashAppearance {
         if (ageSeconds <= 0f || ageSeconds >= durationSeconds) return 0f
         val progress = ageSeconds / durationSeconds
         val appear = smoothStep(ageSeconds / 0.025f)
-        val disappear = 1f - smoothStep((progress - 0.12f) / 0.88f)
+        val disappear = 1f - smoothStep((progress - 0.48f) / 0.52f)
         return appear * disappear
     }
 
     fun sizeScale(ageSeconds: Float, durationSeconds: Float, variation: Float): Float {
         val progress = (ageSeconds / durationSeconds).coerceIn(0f, 1f)
-        return variation * (1f - 0.78f * smoothStep(progress))
+        return variation * (1f - 0.20f * smoothStep(progress))
     }
 
     private fun smoothStep(value: Float): Float {

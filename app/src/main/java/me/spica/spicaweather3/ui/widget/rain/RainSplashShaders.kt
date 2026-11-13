@@ -3,16 +3,20 @@ package me.spica.spicaweather3.ui.widget.rain
 /** 同一套低饱和水材质用于融合水花和不支持浮点 FBO 时的单颗水珠。 */
 internal object RainSplashShaders {
     private val lighting = """
-        vec4 shadeWater(vec3 normal, float coverage, float rim, float visibility) {
-            vec3 lightDir = normalize(vec3(-0.35, -0.55, 1.0));
+        uniform vec2 u_resolution;
+        uniform vec3 u_environment_top;
+        uniform vec3 u_environment_bottom;
+        uniform float u_night;
+        uniform float u_light_side;
+        vec4 shadeWater(vec3 normal, float coverage, float visibility, vec2 uv) {
+            vec3 lightDir = normalize(vec3(u_light_side, -0.75, 0.6));
             vec3 halfDir = normalize(lightDir + vec3(0.0, 0.0, 1.0));
-            float specular = pow(max(dot(normal, halfDir), 0.0), 64.0);
-            vec3 bodyColor = vec3(0.72, 0.82, 0.90);
-            vec3 highlightColor = vec3(0.96, 0.98, 1.0);
-            vec3 color = mix(bodyColor, highlightColor, clamp(rim * 0.25 + specular * 0.75, 0.0, 1.0));
-            // 主体透出背景，边缘与少量高光提供水的轮廓，不随密度堆叠成不透明色块。
-            float opacity = 0.10 + rim * 0.16 + specular * 0.28;
-            return vec4(color, coverage * visibility * opacity);
+            float specular = pow(max(dot(normal, halfDir), 0.0), 10.0);
+            vec3 environment = mix(u_environment_bottom, u_environment_top, uv.y);
+            float gray = dot(environment, vec3(0.2126, 0.7152, 0.0722));
+            vec3 ambient = mix(environment, vec3(gray), 0.65) * mix(1.5, 2.0, u_night);
+            vec3 highlight = vec3(0.59, 0.55, 0.61) * specular * mix(0.5, 0.8, u_night);
+            return vec4(ambient + highlight, coverage * visibility * 0.60);
         }
     """.trimIndent()
 
@@ -65,14 +69,13 @@ internal object RainSplashShaders {
             vec4 acc = texture(u_fbo_tex, v_uv);
             float density = acc.a;
             if (density < 0.005) discard;
-            float coverage = smoothstep(u_threshold * 0.65, u_threshold * 1.25, density);
+            float coverage = smoothstep(u_threshold * 0.88, u_threshold * 1.12, density);
             float visibility = clamp(acc.b / density, 0.0, 1.0);
             if (coverage * visibility < 0.001) discard;
             vec2 normalXY = clamp(acc.rg / density, vec2(-1.0), vec2(1.0));
             float normalZ = sqrt(max(1.0 - dot(normalXY, normalXY), 0.001));
             vec3 normal = normalize(vec3(normalXY, normalZ));
-            float rim = 1.0 - smoothstep(u_threshold * 0.90, u_threshold * 1.80, density);
-            fragColor = shadeWater(normal, coverage, rim, visibility);
+            fragColor = shadeWater(normal, coverage, visibility, v_uv);
         }
     """.trimIndent()
 
@@ -88,8 +91,25 @@ internal object RainSplashShaders {
             if (r2 > 1.0) discard;
             vec3 normal = vec3(p, sqrt(max(1.0 - r2, 0.0)));
             float coverage = 1.0 - smoothstep(0.65, 1.0, r2);
-            float rim = smoothstep(0.18, 0.92, r2);
-            fragColor = shadeWater(normal, coverage, rim, v_opacity);
+            fragColor = shadeWater(normal, coverage, v_opacity, gl_FragCoord.xy / u_resolution);
+        }
+    """.trimIndent()
+
+    /** 同时平滑法线、可见度和密度，随后再裁切水体边界。 */
+    val blurFragment = """
+        #version 300 es
+        precision highp float;
+        uniform sampler2D u_source;
+        uniform vec2 u_texel_step;
+        in vec2 v_uv;
+        out vec4 fragColor;
+        void main() {
+            vec4 sum = texture(u_source, v_uv) * 0.227027;
+            sum += texture(u_source, v_uv + u_texel_step * 1.384615) * 0.316216;
+            sum += texture(u_source, v_uv - u_texel_step * 1.384615) * 0.316216;
+            sum += texture(u_source, v_uv + u_texel_step * 3.230769) * 0.070270;
+            sum += texture(u_source, v_uv - u_texel_step * 3.230769) * 0.070270;
+            fragColor = sum;
         }
     """.trimIndent()
 }

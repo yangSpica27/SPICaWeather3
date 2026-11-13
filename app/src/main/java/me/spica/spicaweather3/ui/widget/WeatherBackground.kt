@@ -10,6 +10,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.toArgb
 import kotlinx.coroutines.launch
 import androidx.compose.ui.geometry.Rect
 import me.spica.spicaweather3.common.type.WeatherAnimType
@@ -19,6 +20,8 @@ import me.spica.spicaweather3.ui.widget.galaxy.GalaxyView
 import me.spica.spicaweather3.ui.widget.haze.HazeView
 import me.spica.spicaweather3.ui.widget.rain.RainView
 import me.spica.spicaweather3.ui.widget.rain.RainTextCollision
+import me.spica.spicaweather3.ui.widget.rain.RainLighting
+import java.util.Calendar
 import me.spica.spicaweather3.ui.widget.snow.SnowView
 import me.spica.spicaweather3.ui.widget.sun.SunView
 
@@ -35,6 +38,14 @@ fun WeatherBackground(
 
   val currentTopColor = remember { Animatable(currentWeatherType.topColor) }
   val currentBottomColor = remember { Animatable(currentWeatherType.bottomColor) }
+  val rainLighting = remember(currentWeatherType) {
+    RainLighting(
+      topColor = currentWeatherType.topColor.toArgb(),
+      bottomColor = currentWeatherType.bottomColor.toArgb(),
+      isNight = currentWeatherType == WeatherAnimType.RainDark,
+      hourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY),
+    )
+  }
 
   LaunchedEffect(currentWeatherType) {
     launch {
@@ -67,7 +78,8 @@ fun WeatherBackground(
       show = currentWeatherType.showRain,
       collisionRect = collisionRect,
       collisionCornerRadiusPx = collisionCornerRadiusPx,
-      textCollisions = textCollisions
+      textCollisions = textCollisions,
+      lighting = rainLighting,
     )
     CloudView(collapsedFraction, currentWeatherType.showCloud)
     SunView(collapsedFraction, currentWeatherType.showSun)

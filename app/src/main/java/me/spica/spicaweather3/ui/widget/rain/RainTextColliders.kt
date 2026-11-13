@@ -2,7 +2,6 @@ package me.spica.spicaweather3.ui.widget.rain
 
 import android.graphics.Bitmap
 import org.jbox2d.collision.shapes.PolygonShape
-import org.jbox2d.common.Settings
 import org.jbox2d.common.Vec2
 import org.jbox2d.dynamics.Body
 import org.jbox2d.dynamics.BodyDef
@@ -15,6 +14,7 @@ internal class RainTextColliders(private val world: World, private val proportio
         val bitmap: Bitmap,
         val generationId: Int,
         val body: Body,
+        val mesh: RainTextMesh,
         var left: Float,
         var top: Float,
     )
@@ -22,6 +22,24 @@ internal class RainTextColliders(private val world: World, private val proportio
     private val entries = LinkedHashMap<String, Entry>()
     private var applied: List<RainTextCollision>? = null
     private val position = Vec2()
+
+    var surfaceSampleCount: Int = 0
+        private set
+
+    /** 使用同一份局部轮廓，文字平移时采样点和碰撞体一起移动。 */
+    fun sampleSurface(index: Int, point: Vec2, normal: Vec2) {
+        require(index in 0 until surfaceSampleCount)
+        var remaining = index
+        for (entry in entries.values) {
+            if (remaining < entry.mesh.surfaces.size) {
+                val sample = entry.mesh.surfaces[remaining]
+                point.set((sample.x + entry.left) / proportion, (sample.y + entry.top) / proportion)
+                normal.set(sample.nx, sample.ny)
+                return
+            }
+            remaining -= entry.mesh.surfaces.size
+        }
+    }
 
     fun update(collisions: List<RainTextCollision>) {
         if (collisions === applied) return
@@ -40,9 +58,12 @@ internal class RainTextColliders(private val world: World, private val proportio
             val old = entries[collision.id]
             if (old == null || old.bitmap !== bitmap || old.generationId != bitmap.generationId) {
                 old?.let { world.destroyBody(it.body) }
-                val body = createBody(bitmap, collision.left, collision.top)
+                val pixels = IntArray(bitmap.width * bitmap.height)
+                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                val mesh = RainTextMesh.fromPixels(bitmap.width, bitmap.height, pixels)
+                val body = createBody(mesh, collision.left, collision.top)
                 entries[collision.id] = Entry(
-                    bitmap, bitmap.generationId, body, collision.left, collision.top
+                    bitmap, bitmap.generationId, body, mesh, collision.left, collision.top
                 )
             } else if (old.left != collision.left || old.top != collision.top) {
                 position.set(collision.left / proportion, collision.top / proportion)
@@ -51,62 +72,29 @@ internal class RainTextColliders(private val world: World, private val proportio
                 old.top = collision.top
             }
         }
+        surfaceSampleCount = entries.values.sumOf { it.mesh.surfaces.size }
         applied = collisions
     }
 
-    private fun createBody(bitmap: Bitmap, left: Float, top: Float): Body {
+    private fun createBody(mesh: RainTextMesh, left: Float, top: Float): Body {
         val body = world.createBody(BodyDef().apply {
             position.set(left / proportion, top / proportion)
         })
-        val pixels = IntArray(bitmap.width * bitmap.height)
-        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-        val sampleStepPx = (bitmap.width / 42).coerceIn(4, 8)
-
-        for (xStart in 0 until bitmap.width step sampleStepPx) {
-            val xEnd = minOf(bitmap.width, xStart + sampleStepPx)
-            var runStart = -1
-            for (y in 0 until bitmap.height) {
-                val row = y * bitmap.width
-                var opaque = false
-                for (x in xStart until xEnd) {
-                    if (pixels[row + x] ushr 24 >= 32) {
-                        opaque = true
-                        break
-                    }
-                }
-                if (opaque) {
-                    if (runStart < 0) runStart = y
-                } else if (runStart >= 0) {
-                    addFixture(body, xStart, xEnd, runStart, y)
-                    runStart = -1
-                }
+        for (polygon in mesh.polygons) {
+            val vertices = Array(polygon.size / 2) { i ->
+                Vec2(polygon[i * 2] / proportion, polygon[i * 2 + 1] / proportion)
             }
-            if (runStart >= 0) addFixture(body, xStart, xEnd, runStart, bitmap.height)
+            val shape = PolygonShape().apply { set(vertices, vertices.size) }
+            body.createFixture(FixtureDef().apply {
+                this.shape = shape
+                friction = 0.8f
+                restitution = 0.15f
+                filter.maskBits = 0b01
+                filter.groupIndex = 0b01
+            })
         }
         // 空白位图同样缓存，避免每一帧重新尝试构建。
         return body
     }
 
-    private fun addFixture(body: Body, xStart: Int, xEnd: Int, yStart: Int, yEnd: Int) {
-        val runHeight = yEnd - yStart
-        if (runHeight < 3) return
-        val halfWidth = (xEnd - xStart) * 0.5f / proportion
-        val halfHeight = runHeight * 0.5f / proportion
-        if (halfWidth < Settings.linearSlop || halfHeight < Settings.linearSlop) return
-
-        val shape = PolygonShape().apply {
-            setAsBox(
-                halfWidth, halfHeight,
-                Vec2((xStart + xEnd) * 0.5f / proportion, (yStart + yEnd) * 0.5f / proportion),
-                0f
-            )
-        }
-        body.createFixture(FixtureDef().apply {
-            this.shape = shape
-            friction = 0.8f
-            restitution = 0.15f
-            filter.maskBits = 0b01
-            filter.groupIndex = 0b01
-        })
-    }
 }

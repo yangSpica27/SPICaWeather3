@@ -28,6 +28,7 @@ fun RainView(
     collisionRect: Rect? = null,
     collisionCornerRadiusPx: Float = 0f,
     textCollisions: List<RainTextCollision> = emptyList(),
+    lighting: RainLighting = RainLighting.Default,
 ) {
     ShowOnIdleContent(
         visible = show,
@@ -41,6 +42,7 @@ fun RainView(
                 view.bindLifecycle(lifecycle)
                 view.setContentVisible(show && inViewport)
                 view.setTextCollisions(textCollisions)
+                view.setLighting(lighting)
                 if (collisionRect != null) {
                     view.setCollisionRect(
                         collisionRect.left,

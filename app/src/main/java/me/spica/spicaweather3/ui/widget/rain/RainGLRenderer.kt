@@ -14,7 +14,8 @@ import kotlin.math.sqrt
  *  - dropProgram              : 背景雨线 → GL_TRIANGLES
  *  - frontDropProgram         : 前景雨滴 → GL_POINTS + 软边拉伸雨滴
  *  - metaballSplatProgram     : Metaball Pass1 → 水花法线、可见度与高斯密度 叠加渲染到离屏 RGBA16F FBO
- *  - metaballCompositeProgram : Metaball Pass2 → alpha 阈值裁切 + Phong 高光合成到屏幕
+ *  - metaballBlurProgram      : 分离式高斯模糊，连接相邻水团的法线与密度
+ *  - metaballCompositeProgram : 阈值裁切 + 环境光和宽高光合成到屏幕
  *
  * Metaball 原理：
  *  Pass1 用 ONE/ONE 加法混合将法线 XY、可见度和密度累加到 FBO；
@@ -102,15 +103,11 @@ class RainGLRenderer {
     // 密度阈值形成液态水体边界；透明度独立于密度变化。
     private val METABALL_COMPOSITE_VERT = """
         #version 300 es
+        layout(location = 0) in vec2 a_position;
         out vec2 v_uv;
-        const vec2 POS[6] = vec2[](
-            vec2(-1.0,-1.0), vec2(1.0,-1.0), vec2(-1.0,1.0),
-            vec2(-1.0, 1.0), vec2(1.0,-1.0), vec2(1.0, 1.0)
-        );
         void main() {
-            vec2 pos  = POS[gl_VertexID];
-            gl_Position = vec4(pos, 0.0, 1.0);
-            v_uv = pos * 0.5 + 0.5;
+            gl_Position = vec4(a_position, 0.0, 1.0);
+            v_uv = a_position * 0.5 + 0.5;
         }
     """.trimIndent()
 
@@ -130,7 +127,7 @@ class RainGLRenderer {
         private const val METABALL_PT_BASE      = 22f
         private const val METABALL_PT_RANGE     = 8f
         // 水体边界阈值：累积 alpha 超过此值 → 视为连续液体
-        private const val METABALL_ALPHA_THRESHOLD = 0.42f
+        private const val METABALL_ALPHA_THRESHOLD = 0.34f
 
         private const val BACKGROUND_FLOATS_PER_VERTEX = 3 // x, y, alpha
         private const val SPLASH_FLOATS_PER_VERTEX = 5 // x, y, energy, opacity, scale
@@ -143,11 +140,15 @@ class RainGLRenderer {
     private var splashProgram = 0          // 降级用：单颗水珠材质
     private var metaballSplatProgram = 0   // Metaball Pass1
     private var metaballCompositeProgram = 0 // Metaball Pass2
+    private var metaballBlurProgram = 0
     private var vboId         = 0
+    private var quadVboId = 0
 
     // Metaball 离屏 FBO（RGBA16F）
     private var metaballFboId  = 0
     private var metaballTexId  = 0
+    private var metaballBlurFboId = 0
+    private var metaballBlurTexId = 0
     private var metaballFboW   = 0
     private var metaballFboH   = 0
     private var useMetaball    = false     // 是否成功启用 Metaball 管线
@@ -171,6 +172,18 @@ class RainGLRenderer {
     // Metaball composite uniforms
     private var compFboTexLoc   = -1
     private var compThresholdLoc = -1
+    private var blurSourceLoc = -1
+    private var blurStepLoc = -1
+
+    private class WaterUniforms(program: Int) {
+        val resolution = GLES30.glGetUniformLocation(program, "u_resolution")
+        val top = GLES30.glGetUniformLocation(program, "u_environment_top")
+        val bottom = GLES30.glGetUniformLocation(program, "u_environment_bottom")
+        val night = GLES30.glGetUniformLocation(program, "u_night")
+        val lightSide = GLES30.glGetUniformLocation(program, "u_light_side")
+    }
+    private var compositeWaterUniforms: WaterUniforms? = null
+    private var fallbackWaterUniforms: WaterUniforms? = null
 
     // VBO 数据缓冲（复用，避免每帧 GC）
     private var floatBuffer: FloatBuffer? = null
@@ -187,6 +200,11 @@ class RainGLRenderer {
         // Metaball 着色器程序
         metaballSplatProgram     = buildProgram(METABALL_SPLAT_VERT,     METABALL_SPLAT_FRAG)
         metaballCompositeProgram = buildProgram(METABALL_COMPOSITE_VERT, METABALL_COMPOSITE_FRAG)
+        metaballBlurProgram = buildProgram(METABALL_COMPOSITE_VERT, RainSplashShaders.blurFragment)
+        compositeWaterUniforms = WaterUniforms(metaballCompositeProgram)
+        fallbackWaterUniforms = WaterUniforms(splashProgram)
+        blurSourceLoc = GLES30.glGetUniformLocation(metaballBlurProgram, "u_source")
+        blurStepLoc = GLES30.glGetUniformLocation(metaballBlurProgram, "u_texel_step")
 
         // 缓存所有 uniform 位置
         dropResolutionLoc   = GLES30.glGetUniformLocation(dropProgram,   "u_resolution")
@@ -208,6 +226,13 @@ class RainGLRenderer {
         val ids = IntArray(1)
         GLES30.glGenBuffers(1, ids, 0)
         vboId = ids[0]
+        GLES30.glGenBuffers(1, ids, 0)
+        quadVboId = ids[0]
+        val quad = ByteBuffer.allocateDirect(12 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        quad.put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, -1f, 1f, 1f, -1f, 1f, 1f)).flip()
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVboId)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, 12 * 4, quad, GLES30.GL_STATIC_DRAW)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
 
         startTimeNs = System.nanoTime()
         initialized = true
@@ -217,7 +242,8 @@ class RainGLRenderer {
     // ───────── 每帧绘制 ─────────
 
     fun draw(simulation: RainSimulation, screenWidth: Int, screenHeight: Int,
-             bgStreaks: BackgroundRainStreaks? = null) {
+             bgStreaks: BackgroundRainStreaks? = null,
+             lighting: RainLighting = RainLighting.Default) {
         if (!initialized || !simulation.initOK) return
 
         val positions  = simulation.positionBuffer
@@ -226,8 +252,7 @@ class RainGLRenderer {
         val infos      = simulation.groupInfos
         val infoCount  = simulation.groupInfoCount
 
-        // 下落粒子不绘制；只有实际接触过碰撞体的粒子组才生成水花。
-        // 统计已碰撞组的粒子数，为背景雨线和水花准备共用 VBO。
+        // 数字表面发射的水团直接可见；面板模式仍由碰撞触发。
         var splashCount = 0
         for (idx in 0 until infoCount) {
             val info = infos[idx]
@@ -279,7 +304,8 @@ class RainGLRenderer {
                     val py    = positions[i].y * prop
                     val spd   = sqrt(vx * vx + vyVal * vyVal)
                     val energy = (spd * prop * 0.00022f).coerceIn(0.25f, 1.0f)
-                    buf.put(px); buf.put(py); buf.put(energy); buf.put(opacity); buf.put(scale)
+                    val pointScale = scale * info.pointScale
+                    buf.put(px); buf.put(py); buf.put(energy); buf.put(opacity); buf.put(pointScale)
                     actualSplashCount++
                 }
             }
@@ -321,9 +347,12 @@ class RainGLRenderer {
 
         // ── Pass 4：水花 Metaball 两 pass 或降级径向渐变 ──
         if (actualSplashCount > 0) {
-            // 按需创建/重建 Metaball FBO（首帧或尺寸变化时）
-            if (screenWidth != metaballFboW || screenHeight != metaballFboH) {
-                createOrResizeMetaballFbo(screenWidth, screenHeight)
+            // 较低分辨率保存水体场，避免全尺寸多次浮点采样；点大小保持屏幕像素尺寸。
+            val renderScale = minOf(0.5f, 640f / maxOf(screenWidth, screenHeight))
+            val targetWidth = (screenWidth * renderScale).toInt().coerceAtLeast(1)
+            val targetHeight = (screenHeight * renderScale).toInt().coerceAtLeast(1)
+            if (targetWidth != metaballFboW || targetHeight != metaballFboH) {
+                createOrResizeMetaballFbo(targetWidth, targetHeight)
             }
 
             if (useMetaball) {
@@ -339,32 +368,33 @@ class RainGLRenderer {
                 bindSplashAttributes(splashByteOffset)
 
                 setResolution(splatResLoc, screenWidth.toFloat(), screenHeight.toFloat())
-                GLES30.glUniform1f(splatPtBaseLoc,  METABALL_PT_BASE)
-                GLES30.glUniform1f(splatPtRangeLoc, METABALL_PT_RANGE)
+                GLES30.glUniform1f(splatPtBaseLoc,  METABALL_PT_BASE * renderScale)
+                GLES30.glUniform1f(splatPtRangeLoc, METABALL_PT_RANGE * renderScale)
                 GLES30.glDrawArrays(GLES30.GL_POINTS, 0, actualSplashCount)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+                for (attribute in 0..3) GLES30.glDisableVertexAttribArray(attribute)
+                blurMetaballs()
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                 GLES30.glViewport(0, 0, screenWidth, screenHeight)
 
                 GLES30.glUseProgram(metaballCompositeProgram)
+                GLES30.glEnable(GLES30.GL_BLEND)
                 setAlphaBlending()
+                setWaterLighting(compositeWaterUniforms!!, lighting, screenWidth, screenHeight)
 
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, metaballTexId)
                 GLES30.glUniform1i(compFboTexLoc, 0)
                 GLES30.glUniform1f(compThresholdLoc, METABALL_ALPHA_THRESHOLD)
 
-                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
-                GLES30.glDisableVertexAttribArray(0)
-                GLES30.glDisableVertexAttribArray(1)
-                GLES30.glDisableVertexAttribArray(2)
-                GLES30.glDisableVertexAttribArray(3)
-                GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 6)
+                drawFullScreenQuad()
 
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
             } else {
                 // 降级：单颗水珠材质（不支持 RGBA16F FBO 时）
                 GLES30.glUseProgram(splashProgram)
                 setAlphaBlending()
+                setWaterLighting(fallbackWaterUniforms!!, lighting, screenWidth, screenHeight)
 
                 bindSplashAttributes(splashByteOffset)
 
@@ -395,59 +425,100 @@ class RainGLRenderer {
      * 不支持浮点 FBO 时使用单水珠材质；RGBA8 无法保存负法线与未饱和的密度。
      */
     private fun createOrResizeMetaballFbo(w: Int, h: Int) {
-        // 释放旧资源
-        if (metaballFboId != 0) {
-            GLES30.glDeleteFramebuffers(1, intArrayOf(metaballFboId), 0)
-            metaballFboId = 0
+        releaseMetaballTargets()
+        val framebuffers = IntArray(2)
+        val textures = IntArray(2)
+        GLES30.glGenFramebuffers(2, framebuffers, 0)
+        GLES30.glGenTextures(2, textures, 0)
+        var complete = true
+        for (i in 0..1) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[i])
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F,
+                w, h, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null
+            )
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebuffers[i])
+            GLES30.glFramebufferTexture2D(
+                GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                GLES30.GL_TEXTURE_2D, textures[i], 0
+            )
+            complete = complete && GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) ==
+                GLES30.GL_FRAMEBUFFER_COMPLETE
         }
-        if (metaballTexId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(metaballTexId), 0)
-            metaballTexId = 0
-        }
-
-        val fboIds = IntArray(1)
-        val texIds = IntArray(1)
-        GLES30.glGenFramebuffers(1, fboIds, 0)
-        GLES30.glGenTextures(1, texIds, 0)
-
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texIds[0])
-        // 尝试 RGBA16F（支持负值法线的有符号浮点格式）
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F,
-            w, h, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null
-        )
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboIds[0])
-        GLES30.glFramebufferTexture2D(
-            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
-            GLES30.GL_TEXTURE_2D, texIds[0], 0
-        )
-
-        // 缓存失败的尺寸，避免不支持浮点 FBO 的设备每帧重新分配和探测。
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        // 缓存失败尺寸，避免旧设备每帧重试分配浮点附件。
         metaballFboW = w
         metaballFboH = h
-        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
-        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-            GLES30.glDeleteFramebuffers(1, fboIds, 0)
-            GLES30.glDeleteTextures(1, texIds, 0)
+        if (!complete) {
+            GLES30.glDeleteFramebuffers(2, framebuffers, 0)
+            GLES30.glDeleteTextures(2, textures, 0)
             useMetaball = false
             return
         }
+        metaballFboId = framebuffers[0]
+        metaballTexId = textures[0]
+        metaballBlurFboId = framebuffers[1]
+        metaballBlurTexId = textures[1]
+        useMetaball = true
+    }
 
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+    private fun blurMetaballs() {
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glUseProgram(metaballBlurProgram)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glUniform1i(blurSourceLoc, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, metaballBlurFboId)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, metaballTexId)
+        GLES30.glUniform2f(blurStepLoc, 0.6f / metaballFboW, 0f)
+        drawFullScreenQuad()
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, metaballFboId)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, metaballBlurTexId)
+        GLES30.glUniform2f(blurStepLoc, 0f, 0.6f / metaballFboH)
+        drawFullScreenQuad()
+    }
 
-        metaballFboId = fboIds[0]
-        metaballTexId = texIds[0]
-        metaballFboW  = w
-        metaballFboH  = h
-        useMetaball   = true
+    /** 显式提供顶点，避免无顶点输入的全屏 pass 在部分 GLES 驱动上不产生片元。 */
+    private fun drawFullScreenQuad() {
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVboId)
+        GLES30.glEnableVertexAttribArray(0)
+        for (attribute in 1..3) GLES30.glDisableVertexAttribArray(attribute)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, 0)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 6)
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+    }
+
+    private fun setWaterLighting(uniforms: WaterUniforms, lighting: RainLighting, w: Int, h: Int) {
+        fun color(location: Int, argb: Int) {
+            GLES30.glUniform3f(location,
+                (argb ushr 16 and 255) / 255f,
+                (argb ushr 8 and 255) / 255f,
+                (argb and 255) / 255f)
+        }
+        color(uniforms.top, lighting.topColor)
+        color(uniforms.bottom, lighting.bottomColor)
+        GLES30.glUniform2f(uniforms.resolution, w.toFloat(), h.toFloat())
+        GLES30.glUniform1f(uniforms.night, if (lighting.isNight) 1f else 0f)
+        val side = ((lighting.hourOfDay.coerceIn(6, 18) - 12) / 6f) * 0.35f
+        GLES30.glUniform1f(uniforms.lightSide, side)
+    }
+
+    private fun releaseMetaballTargets() {
+        if (metaballFboId != 0 || metaballBlurFboId != 0) {
+            GLES30.glDeleteFramebuffers(2, intArrayOf(metaballFboId, metaballBlurFboId), 0)
+            metaballFboId = 0
+            metaballBlurFboId = 0
+        }
+        if (metaballTexId != 0 || metaballBlurTexId != 0) {
+            GLES30.glDeleteTextures(2, intArrayOf(metaballTexId, metaballBlurTexId), 0)
+            metaballTexId = 0
+            metaballBlurTexId = 0
+        }
     }
 
     // ───────── 资源释放 ─────────
@@ -456,6 +527,10 @@ class RainGLRenderer {
         if (vboId != 0) {
             GLES30.glDeleteBuffers(1, intArrayOf(vboId), 0)
             vboId = 0
+        }
+        if (quadVboId != 0) {
+            GLES30.glDeleteBuffers(1, intArrayOf(quadVboId), 0)
+            quadVboId = 0
         }
         if (dropProgram != 0){ GLES30.glDeleteProgram(dropProgram);   dropProgram = 0 }
         if (frontDropProgram != 0) {
@@ -471,14 +546,13 @@ class RainGLRenderer {
             GLES30.glDeleteProgram(metaballCompositeProgram)
             metaballCompositeProgram = 0
         }
-        if (metaballFboId != 0) {
-            GLES30.glDeleteFramebuffers(1, intArrayOf(metaballFboId), 0)
-            metaballFboId = 0
+        if (metaballBlurProgram != 0) {
+            GLES30.glDeleteProgram(metaballBlurProgram)
+            metaballBlurProgram = 0
         }
-        if (metaballTexId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(metaballTexId), 0)
-            metaballTexId = 0
-        }
+        releaseMetaballTargets()
+        compositeWaterUniforms = null
+        fallbackWaterUniforms = null
         initialized = false
         useMetaball = false
         metaballFboW = 0

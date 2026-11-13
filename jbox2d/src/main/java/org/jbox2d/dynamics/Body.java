@@ -128,6 +128,9 @@ public class Body {
 
     m_xf.p.set(bd.position);
     m_xf.q.set(bd.angle);
+    // A newly created body has no motion from a previous transform.
+    // Particle collision runs before World.solve() updates m_xf0.
+    m_xf0.set(m_xf);
 
     m_sweep.localCenter.setZero();
     m_sweep.c0.set(m_xf.p);

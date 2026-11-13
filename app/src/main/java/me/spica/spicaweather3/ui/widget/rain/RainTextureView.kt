@@ -13,6 +13,7 @@ class RainTextureView(context: Context) : TextureView(context), TextureView.Surf
     private var surfaceHeight = 0
     private var collisionRect: FloatArray? = null
     private var textCollisions: List<RainTextCollision> = emptyList()
+    private var lighting = RainLighting.Default
     private var contentVisible = false
     private var aggregatedVisible = false
     private var released = false
@@ -57,6 +58,12 @@ class RainTextureView(context: Context) : TextureView(context), TextureView.Surf
     fun setTextCollisions(collisions: List<RainTextCollision>) {
         if (textCollisions === collisions) return
         textCollisions = collisions
+        publishState()
+    }
+
+    fun setLighting(lighting: RainLighting) {
+        if (this.lighting == lighting) return
+        this.lighting = lighting
         publishState()
     }
 
@@ -117,6 +124,7 @@ class RainTextureView(context: Context) : TextureView(context), TextureView.Surf
             lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true,
         collisionRect = collisionRect,
         textCollisions = textCollisions,
+        lighting = lighting,
     )
 
     private fun publishState() {
